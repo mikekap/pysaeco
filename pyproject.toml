@@ -24,7 +24,6 @@ dependencies = [
   "bleak>=0.22.3",
   "paho-mqtt>=2.1.0",
   "pydantic>=2.9.2",
-  "typer>=0.12.5",
 ]
 
 [project.optional-dependencies]
@@ -34,7 +33,8 @@ dev = [
 ]
 
 [project.scripts]
-pysaeco = "pysaeco.cli:app"
+pysaeco = "pysaeco.cli:main"
+pysaeco-server = "pysaeco.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/mikekap/pysaeco"

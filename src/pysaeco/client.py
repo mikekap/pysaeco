@@ -19,12 +19,14 @@ from pysaeco.avanti import (
     AvantiFrame,
     AvantiPinError,
     AvantiRecipe,
+    AvantiResponse,
     MachineStatus,
     ResponseAssembler,
     brew_packet,
     parse_response_frame,
     raise_for_response_errors,
     read_status_packet,
+    require_response,
     show_pin_packet,
     standby_packet,
     stop_brewing_packet,
@@ -39,9 +41,9 @@ def scan(timeout: float = 5.0, name_prefix: str | None = None) -> list[SaecoClie
 async def _scan(timeout: float, name_prefix: str | None) -> list[SaecoClient]:
     devices = await BleakScanner.discover(timeout=timeout, service_uuids=[SERVICE_UUID])
     if name_prefix is None:
-        return [SaecoClient(device) for device in devices]
+        return [SaecoClient(device.address, name=device.name) for device in devices]
     return [
-        SaecoClient(device)
+        SaecoClient(device.address, name=device.name)
         for device in devices
         if (device.name or "").startswith(name_prefix)
     ]
@@ -52,19 +54,21 @@ class SaecoClient:
         self,
         address_or_device: str | BLEDevice,
         *,
+        name: str | None = None,
         pin: int | None = None,
         timeout: float = 15.0,
         settle_delay: float = 0.25,
         wait_after_write: float = 1.0,
     ) -> None:
         self._address_or_device = address_or_device
+        self._name = name
         self._client: BleakClient | None = None
         self._portal_cm: object | None = None
         self._portal: BlockingPortal | None = None
         self._timeout = timeout
         self._settle_delay = settle_delay
         self._wait_after_write = wait_after_write
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
         self._pin = pin
 
@@ -92,6 +96,8 @@ class SaecoClient:
 
     @property
     def name(self) -> str | None:
+        if self._name is not None:
+            return self._name
         if isinstance(self._address_or_device, str):
             return None
         return self._address_or_device.name
@@ -138,11 +144,12 @@ class SaecoClient:
             previous_pin = self._pin
             if pin is not None:
                 self._pin = pin
-                try:
-                    return self.read_status()
-                except Exception:
+            try:
+                return self.read_status()
+            except Exception:
+                if pin is not None:
                     self._pin = previous_pin
-                    raise
+                raise
 
     def standby(self) -> list[AvantiFrame]:
         return self._call(self._standby, self._require_pin())
@@ -179,10 +186,11 @@ class SaecoClient:
     async def _connect(self) -> None:
         if self._client is None:
             self._client = BleakClient(
-                self._address_or_device, 
-                timeout=self._timeout, 
+                self._address_or_device,
+                timeout=self._timeout,
                 disconnected_callback=self._on_disconnect,
-                services=[SERVICE_UUID])
+                services=[SERVICE_UUID],
+            )
         await self._client.connect()
         logger.info(f"Client {self.address} connected!")
 
@@ -195,22 +203,40 @@ class SaecoClient:
         return await self._write_and_collect(WAKEUP_CHAR_UUID, WAKEUP_VALUE)
 
     async def _show_pin(self) -> list[AvantiFrame]:
-        return await self._write_command(show_pin_packet())
+        return await self._write_command(show_pin_packet(), AvantiResponse.SHOW_PIN)
 
     async def _read_status_frames(self, handle: int) -> list[AvantiFrame]:
-        return await self._write_command(read_status_packet(handle=handle))
+        return await self._write_command(
+            read_status_packet(handle=handle),
+            AvantiResponse.READ_STATUS,
+        )
 
     async def _standby(self, handle: int) -> list[AvantiFrame]:
-        return await self._write_command(standby_packet(handle=handle))
+        return await self._write_command(
+            standby_packet(handle=handle),
+            AvantiResponse.ENTER_STANDBY,
+        )
 
     async def _stop_brewing(self, handle: int) -> list[AvantiFrame]:
-        return await self._write_command(stop_brewing_packet(handle=handle))
+        return await self._write_command(
+            stop_brewing_packet(handle=handle),
+            AvantiResponse.STOP_BREWING,
+        )
 
     async def _brew(self, recipe: AvantiRecipe, handle: int) -> list[AvantiFrame]:
-        return await self._write_command(brew_packet(recipe, handle=handle))
+        return await self._write_command(
+            brew_packet(recipe, handle=handle),
+            AvantiResponse.BREW_PRODUCT,
+        )
 
-    async def _write_command(self, packet: bytes) -> list[AvantiFrame]:
-        return await self._write_and_collect(COMMAND_CHAR_UUID, packet)
+    async def _write_command(
+        self,
+        packet: bytes,
+        expected_response: AvantiResponse,
+    ) -> list[AvantiFrame]:
+        frames = await self._write_and_collect(COMMAND_CHAR_UUID, packet)
+        require_response(frames, expected_response)
+        return frames
 
     async def _write_and_collect(self, characteristic: str, packet: bytes) -> list[AvantiFrame]:
         client = self._active_client()
@@ -247,7 +273,7 @@ class SaecoClient:
 
     def _require_pin(self) -> int:
         if self.pin is None:
-            raise AvantiPinError()
+            raise AvantiPinError(message="PIN is required for this command")
         if not 0 <= self.pin <= 0xFFFF:
             raise ValueError("PIN must fit in 16 bits")
         return self.pin

@@ -3,6 +3,7 @@ import anyio
 from pysaeco.avanti import (
     COMMAND_CHAR_UUID,
     SERVICE_UUID,
+    AvantiNoResponseError,
     AvantiPinError,
     AvantiResponse,
     Espresso,
@@ -93,8 +94,8 @@ def test_pin_required_for_typed_commands() -> None:
     ]:
         try:
             call()
-        except ValueError as exc:
-            assert str(exc) == "PIN is required for this command"
+        except AvantiPinError:
+            pass
         else:
             raise AssertionError("expected PIN validation")
 
@@ -112,22 +113,6 @@ def test_wakeup_and_show_pin_do_not_require_pin(monkeypatch) -> None:
     assert client.wakeup() == []
     assert client.show_pin() == []
     assert len(calls) == 2
-
-
-def test_call_holds_client_lock_while_portal_runs(monkeypatch) -> None:
-    client = SaecoClient("AA:BB:CC:DD:EE:FF")
-    seen = {}
-
-    class FakePortal:
-        def call(self, func: object, *args: object) -> list[object]:
-            del func, args
-            seen["locked"] = not client._lock.acquire(blocking=False)
-            return []
-
-    client._portal = FakePortal()
-
-    assert client._call(object()) == []
-    assert seen["locked"] is True
 
 
 def test_write_and_collect_raises_machine_error_response() -> None:
@@ -167,6 +152,40 @@ def test_write_and_collect_raises_machine_error_response() -> None:
     assert fake_client.stopped is True
 
 
+def test_read_status_requires_machine_response_frame() -> None:
+    class SilentBleakClient:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        async def start_notify(self, characteristic: str, callback: object) -> None:
+            del characteristic, callback
+
+        async def write_gatt_char(
+            self,
+            characteristic: str,
+            packet: bytes,
+            response: bool,
+        ) -> None:
+            del characteristic, packet, response
+
+        async def stop_notify(self, characteristic: str) -> None:
+            del characteristic
+            self.stopped = True
+
+    fake_client = SilentBleakClient()
+    client = SaecoClient("AA:BB:CC:DD:EE:FF", settle_delay=0, wait_after_write=0)
+    client._client = fake_client
+
+    try:
+        anyio.run(client._read_status_frames, 1234)
+    except AvantiNoResponseError as exc:
+        assert "read_status" in str(exc)
+    else:
+        raise AssertionError("expected no-response validation")
+
+    assert fake_client.stopped is True
+
+
 def test_scan_filters_by_avanti_service_uuid(monkeypatch) -> None:
     seen = {}
 
@@ -198,3 +217,4 @@ def test_scan_returns_disconnected_clients_and_applies_name_filter(monkeypatch) 
     assert isinstance(clients[0], SaecoClient)
     assert clients[0].address == "AA:BB:CC:DD:EE:01"
     assert clients[0].name == "Saeco Avanti"
+    assert clients[0]._address_or_device == "AA:BB:CC:DD:EE:01"

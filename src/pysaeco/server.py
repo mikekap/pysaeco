@@ -2,14 +2,20 @@ import json
 import logging
 import sqlite3
 import threading
-import time
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 import paho.mqtt.client as mqtt
 
-from .avanti import AvantiPinError, AvantiRecipe, parse_recipe_expression
+from .avanti import (
+    AvantiNoResponseError,
+    AvantiPinError,
+    AvantiRecipe,
+    MachineStatus,
+    PowerState,
+    parse_recipe_expression,
+)
 from .client import SaecoClient, scan
 from .homeassistant import build_discovery_payloads
 
@@ -21,6 +27,7 @@ def _mqtt_client(host, port) -> mqtt.Client:
     client.connect(host, port)
     client.loop_start()
     return client
+
 
 class Server:
     def __init__(
@@ -45,8 +52,13 @@ class Server:
             self._mqtt_client.on_message = self._on_mqtt_message
             self._mqtt_client.subscribe(f"{self._topic_prefix}/+/command")
 
-        self._discovery_thread = threading.Thread(target=self._discovery_worker, daemon=True)
-        self._devices: dict[str, tuple[threading.Thread, SaecoClient]] = {}
+        self._stop_event = threading.Event()
+        self._discovery_thread = threading.Thread(
+            target=self._discovery_worker,
+            daemon=True,
+            name="pysaeco-discovery",
+        )
+        self._devices: dict[str, tuple[threading.Thread, threading.Event, SaecoClient]] = {}
         self._last_published_status: dict[str, dict[str, object]] = {}
         self._http_server: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
@@ -55,7 +67,28 @@ class Server:
 
     @property
     def devices(self):
-        return [x[1] for x in self._devices.values()]
+        return [entry[-1] for entry in self._devices.values()]
+
+    def start(self) -> None:
+        if not self._discovery_thread.is_alive():
+            self._discovery_thread.start()
+
+    def serve_forever(self) -> None:
+        self.start()
+        try:
+            while not self._stop_event.wait(timeout=3600):
+                pass
+        except KeyboardInterrupt:
+            logger.info("Stopping pysaeco server")
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.stop_http()
+        if self._mqtt_client is not None:
+            self._mqtt_client.disconnect()
+            self._mqtt_client = None
     
     def _get_db(self):
         db = sqlite3.connect(self._database_path)
@@ -102,7 +135,7 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         if self._mqtt_client is None:
             return
 
-        logger.info("Sending discovery payloads for device {d.address}")
+        logger.info("Sending discovery payloads for device %s", d.address)
         for payload in build_discovery_payloads(
             device_id=d.address,
             name=d.name or d.address,
@@ -112,24 +145,28 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         ):
             self._mqtt_client.publish(
                 payload.topic,
-                json.dumps(payload.payload, separators=(",", ":")),
+                json.dumps(payload.payload),
                 retain=True,
             ).wait_for_publish()
 
     def _push_status_update(self, d: SaecoClient):
-        if self._mqtt_client is None or d.last_status is None:
+        if d.last_status is None:
             return
 
-        status = d.last_status.model_dump(mode="json")
+        self._push_status_update_raw(d, d.last_status)
+
+    def _push_status_update_raw(self, d: SaecoClient, last_status: MachineStatus):
+        if self._mqtt_client is None:
+            return
+
+        status = last_status.model_dump(mode="json")
+
         if self._last_published_status.get(d.address) == status:
             return
 
         self._mqtt_client.publish(
             f"{self._topic_prefix}/{_slugify(d.address)}/state",
-            json.dumps(
-                status,
-                separators=(",", ":"),
-            ),
+            json.dumps(status),
             retain=True,
         ).wait_for_publish()
         self._last_published_status[d.address] = status
@@ -213,7 +250,7 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         return (
             status,
             "application/json",
-            json.dumps(data, separators=(",", ":")).encode(),
+            json.dumps(data).encode(),
         )
 
     def _device_from_command_topic(self, topic: str) -> SaecoClient | None:
@@ -266,6 +303,13 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                 self._handle_brew_message(device, data)
             case _:
                 self._handle_unknown_message(device, data)
+        
+        self._wake_device_thread(device)
+
+    def _wake_device_thread(self, device: SaecoClient) -> None:
+        entry = self._devices.get(device.address)
+        if entry is not None and len(entry) >= 2 and isinstance(entry[1], threading.Event):
+            entry[1].set()
 
     def _handle_wakeup_message(self, device: SaecoClient, data: dict):
         del data
@@ -291,29 +335,34 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         logger.warning("Ignoring unknown MQTT action %r for %s", data.get("action"), device.address)
     
     def _discovery_worker(self):
-        while True:
+        while not self._stop_event.is_set():
             try:
                 devices = scan()
 
                 for d in devices:
                     if d.address in self._devices:
                         continue
-                    thread = threading.Thread(target=self._device_thread, args=(d,), daemon=True)
-                    self._devices[d.address] = (thread, d)
+                    event = threading.Event()
+                    thread = threading.Thread(
+                        target=self._device_thread,
+                        args=(d, event),
+                        daemon=True,
+                    )
+                    self._devices[d.address] = (thread, event, d)
                     thread.start()
             except Exception:
                 logger.exception("Failed to scan for new devices")
-            time.sleep(300)
+            self._stop_event.wait(timeout=300)
 
-    def _device_thread(self, d):
+    def _device_thread(self, d: SaecoClient, event: threading.Event):
         try:
-            self._device_thread_inner(d)
+            self._device_thread_inner(d, event)
         except Exception:
             logger.exception(f"Device thread for {d.address} crashed!")
         
         del self._devices[d.address]
 
-    def _device_thread_inner(self, d: SaecoClient):
+    def _device_thread_inner(self, d: SaecoClient, event: threading.Event):
         logger.info(f"Starting thread for device {d.address}")
         pin_from_db = self._pin_from_db(d.address)
         pin_shown = False
@@ -327,6 +376,9 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                         d.read_status()
 
                     self._push_status_update(d)
+                except AvantiNoResponseError:
+                    machine_status = MachineStatus(power=PowerState.OFF)
+                    self._push_status_update_raw(d, machine_status)
                 except AvantiPinError:
                     if pin_from_db is not None:
                         self._remove_pin_from_db(d.address)
@@ -336,10 +388,16 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                         pin_shown = True
                         d.show_pin()
                         logger.info(f"Device {d.address} not paired; showing pin.")
-                to_sleep = 10
-                if d.pin and d.last_status.running:
-                    to_sleep = 3
-                time.sleep(to_sleep)
+
+                self._device_status_sleep(d, event)
+
+    def _device_status_sleep(self, d: SaecoClient, ev: threading.Event):
+        to_sleep = 10
+        if d.pin and d.last_status.running:
+            to_sleep = 3
+
+        ev.wait(timeout=to_sleep)
+        ev.clear()
 
 
 def _slugify(value: str) -> str:

@@ -15,9 +15,11 @@ uv sync --extra dev
 ## CLI
 
 ```bash
-uv run pysaeco scan-ble
-uv run pysaeco ha-discovery --device-id saeco-kitchen --name "Kitchen Saeco"
+uv run pysaeco-server
 ```
+
+By default the server scans for BLE machines, publishes MQTT/Home Assistant discovery to
+`localhost:1883`, and serves the HTTP API/status page at `http://127.0.0.1:8080`.
 
 ## Library sketch
 

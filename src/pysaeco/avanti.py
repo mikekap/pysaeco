@@ -61,9 +61,11 @@ class AvantiResponseCrcError(AvantiError):
 
 
 class AvantiProtocolError(AvantiError):
-    def __init__(self, frame: AvantiFrame) -> None:
+    def __init__(self, frame: AvantiFrame | None = None, message: str | None = None) -> None:
         self.frame = frame
-        super().__init__(f"machine returned {frame.response_name} (payload={frame.payload.hex()})")
+        if message is None and frame is not None:
+            message = f"machine returned {frame.response_name} (payload={frame.payload.hex()})"
+        super().__init__(message or "Avanti protocol error")
 
 
 class AvantiCommandCrcError(AvantiProtocolError):
@@ -80,6 +82,20 @@ class AvantiCommandError(AvantiProtocolError):
 
 class AvantiPinError(AvantiProtocolError):
     """The machine rejected the command PIN/handle."""
+
+
+class AvantiNoResponseError(AvantiProtocolError):
+    """The machine did not return a response frame."""
+
+
+class AvantiUnexpectedResponseError(AvantiProtocolError):
+    """The machine returned valid frames, but not the response we expected."""
+
+    def __init__(self, expected: AvantiResponse, frames: list[AvantiFrame]) -> None:
+        self.expected = expected
+        self.frames = frames
+        names = ", ".join(frame.response_name for frame in frames) or "none"
+        super().__init__(message=f"expected {expected.name.lower()} response, got {names}")
 
 
 PROTOCOL_ERROR_TYPES: dict[AvantiResponse, type[AvantiProtocolError]] = {
@@ -144,7 +160,7 @@ WARNING_NAMES: dict[int, str] = {
 }
 
 
-WARNING2_NAMES: dict[int, str] = {
+FEATURE_NAMES: dict[int, str] = {
     1: "bean_hopper_door_present",
     2: "water_filter_present",
 }
@@ -340,6 +356,13 @@ def raise_for_response_errors(frames: list[AvantiFrame]) -> None:
             raise PROTOCOL_ERROR_TYPES[response](frame)
 
 
+def require_response(frames: list[AvantiFrame], expected: AvantiResponse) -> None:
+    if not frames:
+        raise AvantiNoResponseError(message=f"expected {expected.name.lower()} response")
+    if not any(frame.response == expected for frame in frames):
+        raise AvantiUnexpectedResponseError(expected, frames)
+
+
 class MachineStatus(BaseModel):
     """State document published to MQTT."""
 
@@ -352,7 +375,7 @@ class MachineStatus(BaseModel):
     warning: tuple[str, ...] = ()
     maintenance: str | None = None
     phase: int | None = None
-    warning2: tuple[str, ...] = ()
+    features: tuple[str, ...] = ()
     phase_name: str | None = None
     descaling_needed: bool = False
     raw: dict[str, object] = Field(default_factory=dict)
@@ -377,7 +400,7 @@ class MachineStatus(BaseModel):
         if status_frame is None:
             return cls(raw={"transport": "ble", "frames": raw_frames})
 
-        error, warning, maintenance, phase, warning2 = status_frame.payload[:5]
+        error, warning, maintenance, phase, features = status_frame.payload[:5]
         brew = _brew_for_status(error, phase)
         return cls(
             power=_power_for_phase(phase),
@@ -387,7 +410,7 @@ class MachineStatus(BaseModel):
             warning=_active_names(warning, WARNING_NAMES),
             maintenance=_maintenance_name(maintenance),
             phase=phase,
-            warning2=_active_names(warning2, WARNING2_NAMES),
+            features=_active_names(features, FEATURE_NAMES),
             phase_name=_enum_name(MachinePhase, phase),
             descaling_needed=maintenance == MaintenanceStatus.DESCALING_NEEDED,
             raw={"transport": "ble", "frames": raw_frames},
@@ -452,11 +475,7 @@ def _active_names(value: int, names: dict[int, str]) -> tuple[str, ...]:
 
 
 def _power_for_phase(phase: int) -> PowerState:
-    if phase in {
-        MachinePhase.SHUTTING_DOWN,
-        MachinePhase.SHUTTING_DOWN_RINSING,
-    }:
-        return PowerState.OFF
+    del phase
     return PowerState.ON
 
 
