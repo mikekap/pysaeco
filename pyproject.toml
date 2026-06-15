@@ -1,0 +1,58 @@
+[project]
+name = "pysaeco"
+version = "0.1.0"
+description = "Library and CLI for communicating with Saeco-family coffee machines over BLE, with MQTT discovery for Home Assistant."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "pysaeco contributors" }
+]
+keywords = ["saeco", "coffee", "ble", "mqtt", "home-assistant"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Home Automation",
+]
+dependencies = [
+  "anyio>=4.6.2",
+  "bleak>=0.22.3",
+  "paho-mqtt>=2.1.0",
+  "pydantic>=2.9.2",
+  "typer>=0.12.5",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.3",
+  "ruff>=0.7.0",
+]
+
+[project.scripts]
+pysaeco = "pysaeco.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/mikekap/pysaeco"
+Issues = "https://github.com/mikekap/pysaeco/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pysaeco"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
