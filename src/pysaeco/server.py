@@ -385,9 +385,14 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                         pin_from_db = None
 
                     if not pin_shown:
-                        pin_shown = True
-                        d.show_pin()
-                        logger.info(f"Device {d.address} not paired; showing pin.")
+                        try:
+                            d.show_pin()
+                        except AvantiNoResponseError:
+                            machine_status = MachineStatus(power=PowerState.OFF)
+                            self._push_status_update_raw(d, machine_status)
+                        else:
+                            pin_shown = True
+                            logger.info(f"Device {d.address} not paired; showing pin.")
 
                 self._device_status_sleep(d, event)
 
