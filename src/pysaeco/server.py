@@ -2,6 +2,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
@@ -11,7 +12,9 @@ import paho.mqtt.client as mqtt
 from .avanti import (
     AvantiNoResponseError,
     AvantiPinError,
+    AvantiProtocolError,
     AvantiRecipe,
+    BrewState,
     MachineStatus,
     PowerState,
     parse_recipe_expression,
@@ -33,7 +36,11 @@ class Server:
         autodiscovery_recipes: Sequence[AvantiRecipe] | None,
         http_host: str | None = None,
         http_port: int = 8080,
+        idle_timeout: float | None = 1800.0,
     ):
+        if idle_timeout is not None and idle_timeout < 0:
+            raise ValueError("idle_timeout must be non-negative")
+        self._idle_timeout = None if idle_timeout == 0 else idle_timeout
         self._database_path = database_path
         self._init_db()
 
@@ -375,6 +382,7 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         logger.info(f"Starting thread for device {d.address}")
         pin_from_db = self._pin_from_db(d.address)
         pin_shown = False
+        idle_since: float | None = None
         d.on_disconnect = event.set
         with d:
             self._push_discovery(d)
@@ -388,10 +396,13 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                         d.read_status()
 
                     self._push_status_update(d)
+                    idle_since = self._update_idle_standby(d, idle_since)
                 except AvantiNoResponseError:
+                    idle_since = None
                     d.record_status(MachineStatus(power=PowerState.OFF))
                     self._push_status_update(d)
                 except AvantiPinError:
+                    idle_since = None
                     if pin_from_db is not None:
                         self._remove_pin_from_db(d.address)
                         pin_from_db = None
@@ -407,6 +418,37 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                             logger.info(f"Device {d.address} not paired; showing pin.")
 
                 self._device_status_sleep(d, event)
+
+    def _update_idle_standby(self, d: SaecoClient, idle_since: float | None) -> float | None:
+        if self._idle_timeout is None or d.pin is None:
+            return None
+
+        status = d.last_status
+        is_idle_on = (
+            status is not None
+            and status.power == PowerState.ON
+            and status.brew == BrewState.IDLE
+            and not status.running
+        )
+        if not is_idle_on:
+            return None
+
+        now = time.monotonic()
+        if idle_since is None:
+            return now
+
+        elapsed = now - idle_since
+        if elapsed < self._idle_timeout:
+            return idle_since
+
+        logger.info("Device %s has been idle for %.0fs; sending standby.", d.address, elapsed)
+        try:
+            d.standby()
+        except (AvantiNoResponseError, AvantiPinError):
+            raise
+        except AvantiProtocolError as exc:
+            logger.warning("Failed to send idle standby to device %s: %s", d.address, exc)
+        return None
 
     def _device_status_sleep(self, d: SaecoClient, ev: threading.Event):
         to_sleep = 10
