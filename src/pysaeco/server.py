@@ -74,8 +74,8 @@ class Server:
             self._discovery_thread.start()
 
     def serve_forever(self) -> None:
-        self.start()
         try:
+            self.start()
             while not self._stop_event.wait(timeout=3600):
                 pass
         except KeyboardInterrupt:
@@ -85,6 +85,13 @@ class Server:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._discovery_thread.is_alive():
+            self._discovery_thread.join(timeout=5.0)
+        entries = list(self._devices.values())
+        for _, event, _ in entries:
+            event.set()
+        for thread, _, _ in entries:
+            thread.join(timeout=5.0)
         self.stop_http()
         if self._mqtt_client is not None:
             self._mqtt_client.disconnect()
@@ -340,6 +347,8 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                 devices = scan()
 
                 for d in devices:
+                    if self._stop_event.is_set():
+                        return
                     if d.address in self._devices:
                         continue
                     event = threading.Event()
@@ -369,7 +378,7 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         d.on_disconnect = event.set
         with d:
             self._push_discovery(d)
-            while True:
+            while not self._stop_event.is_set():
                 try:
                     if not d.is_connected:
                         break

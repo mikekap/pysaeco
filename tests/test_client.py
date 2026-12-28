@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import anyio
+from bleak.backends.device import BLEDevice
 
 from pysaeco.avanti import (
     COMMAND_CHAR_UUID,
@@ -12,12 +13,6 @@ from pysaeco.avanti import (
     crc16_ccitt,
 )
 from pysaeco.client import SaecoClient, scan
-
-
-class FakeDevice:
-    def __init__(self, address: str, name: str | None) -> None:
-        self.address = address
-        self.name = name
 
 
 def response_packet(response: AvantiResponse, payload: bytes = b"") -> bytes:
@@ -262,6 +257,36 @@ def test_read_status_requires_machine_response_frame() -> None:
     assert fake_client.stopped is True
 
 
+def test_connected_bluez_devices(monkeypatch) -> None:
+    from pysaeco.client import _connected_devices
+
+    props = {"Address": "AA:BB", "Connected": True, "UUIDs": [SERVICE_UUID.upper()]}
+    objects = {
+        "/device": {"Device": props},
+        "/offline": {"Device": dict(props, Connected=False)},
+        "/other": {"Device": dict(props, UUIDs=[])},
+    }
+    devices = _connected_devices(objects, "Device", SERVICE_UUID)
+    assert [device.address for device in devices] == ["AA:BB"]
+    assert devices[0].details["path"] == "/device"
+
+    async def connected(service_uuid):
+        return devices
+
+    async def discover(**kwargs):
+        return [BLEDevice("AA:BB", "Advertised", {}), BLEDevice("CC:DD", None, {})]
+
+    monkeypatch.setattr("pysaeco.client._bluez_connected_devices", connected)
+    monkeypatch.setattr("pysaeco.client.BleakScanner.discover", discover)
+    assert [d.name for d in scan()] == ["Advertised", None]
+    monkeypatch.setattr("pysaeco.client.BleakScanner.discover", empty_scan)
+    assert scan()[0]._address_or_device is devices[0]
+
+
+async def empty_scan(*args, **kwargs):
+    return []
+
+
 def test_scan_filters_by_avanti_service_uuid(monkeypatch) -> None:
     seen = {}
 
@@ -270,6 +295,7 @@ def test_scan_filters_by_avanti_service_uuid(monkeypatch) -> None:
         seen["service_uuids"] = service_uuids
         return []
 
+    monkeypatch.setattr("pysaeco.client._bluez_connected_devices", empty_scan)
     monkeypatch.setattr("pysaeco.client.BleakScanner.discover", fake_discover)
 
     assert scan(timeout=1.5) == []
@@ -277,14 +303,15 @@ def test_scan_filters_by_avanti_service_uuid(monkeypatch) -> None:
 
 
 def test_scan_returns_disconnected_clients_and_applies_name_filter(monkeypatch) -> None:
-    async def fake_discover(*, timeout: float, service_uuids: list[str]) -> list[FakeDevice]:
+    async def fake_discover(*, timeout: float, service_uuids: list[str]) -> list[BLEDevice]:
         del timeout, service_uuids
         return [
-            FakeDevice("AA:BB:CC:DD:EE:01", "Saeco Avanti"),
-            FakeDevice("AA:BB:CC:DD:EE:02", "Other"),
-            FakeDevice("AA:BB:CC:DD:EE:03", None),
+            BLEDevice("AA:BB:CC:DD:EE:01", "Saeco Avanti", {}),
+            BLEDevice("AA:BB:CC:DD:EE:02", "Other", {}),
+            BLEDevice("AA:BB:CC:DD:EE:03", None, {}),
         ]
 
+    monkeypatch.setattr("pysaeco.client._bluez_connected_devices", empty_scan)
     monkeypatch.setattr("pysaeco.client.BleakScanner.discover", fake_discover)
 
     clients = scan(name_prefix="Saeco")
@@ -293,4 +320,4 @@ def test_scan_returns_disconnected_clients_and_applies_name_filter(monkeypatch) 
     assert isinstance(clients[0], SaecoClient)
     assert clients[0].address == "AA:BB:CC:DD:EE:01"
     assert clients[0].name == "Saeco Avanti"
-    assert clients[0]._address_or_device == "AA:BB:CC:DD:EE:01"
+    assert isinstance(clients[0]._address_or_device, BLEDevice)

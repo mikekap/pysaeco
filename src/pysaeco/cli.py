@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -30,6 +31,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         http_host=http_host,
         http_port=args.http_port,
     )
+    # Let SIGTERM use the same graceful shutdown path as Ctrl+C.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     server.serve_forever()
 
 
