@@ -1,6 +1,5 @@
 import json
 import logging
-import signal
 import sqlite3
 import threading
 from collections.abc import Sequence
@@ -75,10 +74,6 @@ class Server:
             self._discovery_thread.start()
 
     def serve_forever(self) -> None:
-        previous_sigterm = None
-        if threading.current_thread() is threading.main_thread():
-            previous_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGTERM, lambda signum, frame: self._stop_event.set())
         try:
             self.start()
             while not self._stop_event.wait(timeout=3600):
@@ -86,8 +81,6 @@ class Server:
         except KeyboardInterrupt:
             logger.info("Stopping pysaeco server")
         finally:
-            if previous_sigterm is not None:
-                signal.signal(signal.SIGTERM, previous_sigterm)
             self.stop()
 
     def stop(self) -> None:
