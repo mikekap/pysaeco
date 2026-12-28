@@ -359,17 +359,20 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
             self._device_thread_inner(d, event)
         except Exception:
             logger.exception(f"Device thread for {d.address} crashed!")
-        
-        del self._devices[d.address]
+        finally:
+            self._devices.pop(d.address, None)
 
     def _device_thread_inner(self, d: SaecoClient, event: threading.Event):
         logger.info(f"Starting thread for device {d.address}")
         pin_from_db = self._pin_from_db(d.address)
         pin_shown = False
+        d.on_disconnect = event.set
         with d:
             self._push_discovery(d)
             while True:
                 try:
+                    if not d.is_connected:
+                        break
                     if pin_from_db is not None and d.pin is None:
                         d.pair(pin_from_db)
                     else:
