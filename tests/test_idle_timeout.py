@@ -45,9 +45,6 @@ class ScriptedDevice:
             raise item
         return self.record_status(item)
 
-    def wakeup(self) -> None:
-        pass
-
     def standby(self) -> None:
         self.standby_calls += 1
         if self.standby_error is not None:
@@ -130,7 +127,7 @@ def test_idle_timeout_resets_after_power_off(tmp_path, monkeypatch) -> None:
     assert device.standby_calls == 0
 
 
-def test_idle_timeout_resets_on_user_command(tmp_path, monkeypatch) -> None:
+def test_idle_timeout_ignores_unpaired_device(tmp_path, monkeypatch) -> None:
     server = Server(
         str(tmp_path / "db"),
         None,
@@ -140,20 +137,11 @@ def test_idle_timeout_resets_on_user_command(tmp_path, monkeypatch) -> None:
         None,
         idle_timeout=600,
     )
-    device = ScriptedDevice([])
-    device.record_status(_idle_on())
+    device = ScriptedDevice([_idle_on(), _idle_on()], pin=None)
 
-    times = iter([100.0, 500.0, 1099.0, 1100.0])
-    monkeypatch.setattr("pysaeco.server.time.monotonic", lambda: next(times))
+    _run_polls(server, device, [100.0, 900.0], monkeypatch)
 
-    server._check_idle_standby(device)
-    server._handle_command(device, {"action": "wakeup"})
-    server._check_idle_standby(device)
-    server._check_idle_standby(device)
     assert device.standby_calls == 0
-
-    server._check_idle_standby(device)
-    assert device.standby_calls == 1
 
 
 @pytest.mark.parametrize("idle_timeout", [None, 0, 0.0])
