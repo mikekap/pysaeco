@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import datetime
 import logging
+import sys
 import threading
 from typing import Any
 
@@ -38,14 +39,50 @@ def scan(timeout: float = 5.0, name_prefix: str | None = None) -> list[SaecoClie
     return anyio.run(_scan, timeout, name_prefix)
 
 
+async def _bluez_connected_devices(service_uuid: str) -> list[BLEDevice]:
+    if sys.platform != "linux":
+        return []
+    try:
+        from bleak.backends.bluezdbus.defs import DEVICE_INTERFACE
+        from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+
+        manager = await get_global_bluez_manager()
+        # Bleak does not expose a public list of connected BlueZ devices.
+        return _connected_devices(manager._properties.copy(), DEVICE_INTERFACE, service_uuid)
+    except Exception:
+        logger.debug("Unable to query BlueZ connected devices", exc_info=True)
+        return []
+
+
+
+def _connected_devices(properties: dict, interface: str, service_uuid: str) -> list[BLEDevice]:
+    target_uuid = service_uuid.lower()
+    connected: list[BLEDevice] = []
+    for path, interfaces in properties.items():
+        props = interfaces.get(interface)
+        if not props or not props.get("Connected"):
+            continue
+        uuids = [u.lower() for u in props.get("UUIDs", ())]
+        if target_uuid not in uuids:
+            continue
+        address = props.get("Address")
+        if not address:
+            continue
+        alias = props.get("Alias")
+        name = None if alias == address.replace(":", "-") else (alias or props.get("Name"))
+        connected.append(BLEDevice(address, name, {"path": path, "props": props.copy()}))
+    return connected
+
+
 async def _scan(timeout: float, name_prefix: str | None) -> list[SaecoClient]:
     devices = await BleakScanner.discover(timeout=timeout, service_uuids=[SERVICE_UUID])
-    if name_prefix is None:
-        return [SaecoClient(device.address, name=device.name) for device in devices]
+    by_address = {device.address: device for device in devices}
+    for device in await _bluez_connected_devices(SERVICE_UUID):
+        by_address.setdefault(device.address, device)
     return [
-        SaecoClient(device.address, name=device.name)
-        for device in devices
-        if (device.name or "").startswith(name_prefix)
+        SaecoClient(device)
+        for device in by_address.values()
+        if name_prefix is None or (device.name or "").startswith(name_prefix)
     ]
 
 

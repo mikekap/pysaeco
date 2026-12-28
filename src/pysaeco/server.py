@@ -1,5 +1,6 @@
 import json
 import logging
+import signal
 import sqlite3
 import threading
 from collections.abc import Sequence
@@ -74,17 +75,30 @@ class Server:
             self._discovery_thread.start()
 
     def serve_forever(self) -> None:
-        self.start()
+        previous_sigterm = None
+        if threading.current_thread() is threading.main_thread():
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, lambda signum, frame: self._stop_event.set())
         try:
+            self.start()
             while not self._stop_event.wait(timeout=3600):
                 pass
         except KeyboardInterrupt:
             logger.info("Stopping pysaeco server")
         finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
             self.stop()
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._discovery_thread.is_alive():
+            self._discovery_thread.join(timeout=5.0)
+        entries = list(self._devices.values())
+        for _, event, _ in entries:
+            event.set()
+        for thread, _, _ in entries:
+            thread.join(timeout=5.0)
         self.stop_http()
         if self._mqtt_client is not None:
             self._mqtt_client.disconnect()
@@ -340,6 +354,8 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                 devices = scan()
 
                 for d in devices:
+                    if self._stop_event.is_set():
+                        return
                     if d.address in self._devices:
                         continue
                     event = threading.Event()
@@ -368,7 +384,7 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         pin_shown = False
         with d:
             self._push_discovery(d)
-            while True:
+            while not self._stop_event.is_set():
                 try:
                     if pin_from_db is not None and d.pin is None:
                         d.pair(pin_from_db)
