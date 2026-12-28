@@ -2,6 +2,7 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
@@ -11,7 +12,9 @@ import paho.mqtt.client as mqtt
 from .avanti import (
     AvantiNoResponseError,
     AvantiPinError,
+    AvantiProtocolError,
     AvantiRecipe,
+    BrewState,
     MachineStatus,
     PowerState,
     parse_recipe_expression,
@@ -33,7 +36,11 @@ class Server:
         autodiscovery_recipes: Sequence[AvantiRecipe] | None,
         http_host: str | None = None,
         http_port: int = 8080,
+        idle_timeout: float | None = 1800.0,
     ):
+        if idle_timeout is not None and idle_timeout < 0:
+            raise ValueError("idle_timeout must be non-negative")
+        self._idle_timeout = None if idle_timeout == 0 else idle_timeout
         self._database_path = database_path
         self._init_db()
 
@@ -55,6 +62,7 @@ class Server:
             name="pysaeco-discovery",
         )
         self._devices: dict[str, tuple[threading.Thread, threading.Event, SaecoClient]] = {}
+        self._idle_since: dict[str, float] = {}
         self._last_published_status: dict[str, dict[str, object]] = {}
         self._http_server: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
@@ -300,14 +308,19 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         match action:
             case "wakeup":
                 self._handle_wakeup_message(device, data)
+                self._idle_since.pop(device.address, None)
             case "standby":
                 self._handle_standby_message(device, data)
+                self._idle_since.pop(device.address, None)
             case "stop_brewing":
                 self._handle_stop_brewing_message(device, data)
+                self._idle_since.pop(device.address, None)
             case "set_pin":
                 self._handle_set_pin_message(device, data)
+                self._idle_since.pop(device.address, None)
             case "brew":
                 self._handle_brew_message(device, data)
+                self._idle_since.pop(device.address, None)
             case _:
                 self._handle_unknown_message(device, data)
         
@@ -370,6 +383,7 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
             logger.exception(f"Device thread for {d.address} crashed!")
         finally:
             self._devices.pop(d.address, None)
+            self._idle_since.pop(d.address, None)
 
     def _device_thread_inner(self, d: SaecoClient, event: threading.Event):
         logger.info(f"Starting thread for device {d.address}")
@@ -388,10 +402,13 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                         d.read_status()
 
                     self._push_status_update(d)
+                    self._check_idle_standby(d)
                 except AvantiNoResponseError:
+                    self._idle_since.pop(d.address, None)
                     d.record_status(MachineStatus(power=PowerState.OFF))
                     self._push_status_update(d)
                 except AvantiPinError:
+                    self._idle_since.pop(d.address, None)
                     if pin_from_db is not None:
                         self._remove_pin_from_db(d.address)
                         pin_from_db = None
@@ -407,6 +424,41 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                             logger.info(f"Device {d.address} not paired; showing pin.")
 
                 self._device_status_sleep(d, event)
+
+    def _check_idle_standby(self, d: SaecoClient) -> None:
+        if self._idle_timeout is None or d.pin is None:
+            self._idle_since.pop(d.address, None)
+            return
+
+        status = d.last_status
+        is_idle_on = (
+            status is not None
+            and status.power == PowerState.ON
+            and status.brew == BrewState.IDLE
+            and not status.running
+        )
+        if not is_idle_on:
+            self._idle_since.pop(d.address, None)
+            return
+
+        now = time.monotonic()
+        idle_since = self._idle_since.get(d.address)
+        if idle_since is None:
+            self._idle_since[d.address] = now
+            return
+
+        elapsed = now - idle_since
+        if elapsed < self._idle_timeout:
+            return
+
+        logger.info("Device %s has been idle for %.0fs; sending standby.", d.address, elapsed)
+        self._idle_since.pop(d.address, None)
+        try:
+            d.standby()
+        except (AvantiNoResponseError, AvantiPinError):
+            raise
+        except AvantiProtocolError as exc:
+            logger.warning("Failed to send idle standby to device %s: %s", d.address, exc)
 
     def _device_status_sleep(self, d: SaecoClient, ev: threading.Event):
         to_sleep = 10

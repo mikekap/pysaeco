@@ -11,7 +11,10 @@ from pysaeco.server import Server
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.idle_timeout < 0:
+        parser.error("--idle-timeout must be >= 0")
     logging.basicConfig(
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -20,6 +23,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     recipes = _parse_recipes(args.recipe)
     mqtt_host = None if args.no_mqtt else args.mqtt_host
     http_host = None if args.no_http else args.http_host
+    idle_timeout = None if args.idle_timeout == 0 else args.idle_timeout
 
     server = Server(
         database_path=str(args.database),
@@ -30,6 +34,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         autodiscovery_recipes=recipes,
         http_host=http_host,
         http_port=args.http_port,
+        idle_timeout=idle_timeout,
     )
     # Let SIGTERM use the same graceful shutdown path as Ctrl+C.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
@@ -92,6 +97,15 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "Recipe expression to expose to Home Assistant. "
             "Can be repeated, e.g. --recipe 'Espresso(coffee_ml=45)'."
+        ),
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=1800.0,
+        help=(
+            "Seconds of idle time while powered on before sending standby "
+            "(0 to disable). Default: %(default)s"
         ),
     )
     parser.add_argument(
