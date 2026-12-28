@@ -40,6 +40,12 @@ def scan(timeout: float = 5.0, name_prefix: str | None = None) -> list[SaecoClie
 
 
 async def _bluez_connected_devices(service_uuid: str) -> list[BLEDevice]:
+    """Find machines that a normal BLE scan can miss after a server restart.
+
+    BlueZ can keep the link open after pysaeco exits unexpectedly. A connected
+    machine may stop advertising, so even a longer scan won't find it. Check
+    BlueZ's connected devices for the same service UUID we scan for.
+    """
     if sys.platform != "linux":
         return []
     try:
@@ -47,12 +53,12 @@ async def _bluez_connected_devices(service_uuid: str) -> list[BLEDevice]:
         from bleak.backends.bluezdbus.manager import get_global_bluez_manager
 
         manager = await get_global_bluez_manager()
-        # Bleak does not expose a public list of connected BlueZ devices.
+        # Bleak has no public API for this list. If its private cache changes,
+        # fall back to the regular scan results.
         return _connected_devices(manager._properties.copy(), DEVICE_INTERFACE, service_uuid)
     except Exception:
         logger.debug("Unable to query BlueZ connected devices", exc_info=True)
         return []
-
 
 
 def _connected_devices(properties: dict, interface: str, service_uuid: str) -> list[BLEDevice]:
@@ -70,6 +76,8 @@ def _connected_devices(properties: dict, interface: str, service_uuid: str) -> l
             continue
         alias = props.get("Alias")
         name = None if alias == address.replace(":", "-") else (alias or props.get("Name"))
+        # Preserve the BlueZ object path so Bleak can use the existing link.
+        # Passing just the address would trigger another scan for the silent device.
         connected.append(BLEDevice(address, name, {"path": path, "props": props.copy()}))
     return connected
 
