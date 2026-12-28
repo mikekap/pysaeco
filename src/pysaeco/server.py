@@ -1,5 +1,6 @@
 import json
 import logging
+import signal
 import sqlite3
 import threading
 from collections.abc import Sequence
@@ -50,6 +51,7 @@ class Server:
         self._mqtt_client = _mqtt_client(mqtt_host, mqtt_port) if mqtt_host is not None else None
         if self._mqtt_client is not None:
             self._mqtt_client.on_message = self._on_mqtt_message
+            self._mqtt_client.on_connect = self._on_mqtt_connect
             self._mqtt_client.subscribe(f"{self._topic_prefix}/+/command")
 
         self._stop_event = threading.Event()
@@ -74,6 +76,10 @@ class Server:
             self._discovery_thread.start()
 
     def serve_forever(self) -> None:
+        previous_sigterm = None
+        if threading.current_thread() is threading.main_thread():
+            previous_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGTERM, lambda signum, frame: self._stop_event.set())
         self.start()
         try:
             while not self._stop_event.wait(timeout=3600):
@@ -81,10 +87,20 @@ class Server:
         except KeyboardInterrupt:
             logger.info("Stopping pysaeco server")
         finally:
+            if previous_sigterm is not None:
+                signal.signal(signal.SIGTERM, previous_sigterm)
             self.stop()
 
     def stop(self) -> None:
         self._stop_event.set()
+        entries = list(self._devices.values())
+        for entry in entries:
+            if len(entry) >= 2 and isinstance(entry[1], threading.Event):
+                entry[1].set()
+        for entry in entries:
+            thread = entry[0] if entry else None
+            if isinstance(thread, threading.Thread) and thread.is_alive():
+                thread.join(timeout=5.0)
         self.stop_http()
         if self._mqtt_client is not None:
             self._mqtt_client.disconnect()
@@ -170,6 +186,10 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
             retain=True,
         ).wait_for_publish()
         self._last_published_status[d.address] = status
+
+    def _on_mqtt_connect(self, client, userdata, flags, reason_code, properties=None):
+        del userdata, flags, reason_code, properties
+        client.subscribe(f"{self._topic_prefix}/+/command")
 
     def _on_mqtt_message(self, client, userdata, message):
         del client, userdata
@@ -335,9 +355,10 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
         logger.warning("Ignoring unknown MQTT action %r for %s", data.get("action"), device.address)
     
     def _discovery_worker(self):
+        logger.info("Starting discovery loop")
         while not self._stop_event.is_set():
             try:
-                devices = scan()
+                devices = scan(timeout=10.0)
 
                 for d in devices:
                     if d.address in self._devices:
@@ -352,23 +373,28 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                     thread.start()
             except Exception:
                 logger.exception("Failed to scan for new devices")
-            self._stop_event.wait(timeout=300)
+            self._stop_event.wait(timeout=30)
 
     def _device_thread(self, d: SaecoClient, event: threading.Event):
         try:
             self._device_thread_inner(d, event)
         except Exception:
             logger.exception(f"Device thread for {d.address} crashed!")
-        
-        del self._devices[d.address]
+        finally:
+            self._devices.pop(d.address, None)
 
     def _device_thread_inner(self, d: SaecoClient, event: threading.Event):
         logger.info(f"Starting thread for device {d.address}")
         pin_from_db = self._pin_from_db(d.address)
         pin_shown = False
+        if hasattr(d, "set_disconnected_callback"):
+            d.set_disconnected_callback(event.set)
         with d:
             self._push_discovery(d)
-            while True:
+            while not self._stop_event.is_set():
+                if not getattr(d, "is_connected", True):
+                    logger.info(f"Device {d.address} disconnected; stopping device thread.")
+                    break
                 try:
                     if pin_from_db is not None and d.pin is None:
                         d.pair(pin_from_db)
@@ -378,6 +404,8 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                     self._push_status_update(d)
                 except AvantiNoResponseError:
                     machine_status = MachineStatus(power=PowerState.OFF)
+                    if hasattr(d, "record_status"):
+                        d.record_status(machine_status)
                     self._push_status_update_raw(d, machine_status)
                 except AvantiPinError:
                     if pin_from_db is not None:
@@ -389,16 +417,21 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                             d.show_pin()
                         except AvantiNoResponseError:
                             machine_status = MachineStatus(power=PowerState.OFF)
+                            if hasattr(d, "record_status"):
+                                d.record_status(machine_status)
                             self._push_status_update_raw(d, machine_status)
                         else:
                             pin_shown = True
                             logger.info(f"Device {d.address} not paired; showing pin.")
 
+                if not getattr(d, "is_connected", True):
+                    logger.info(f"Device {d.address} disconnected; stopping device thread.")
+                    break
                 self._device_status_sleep(d, event)
 
     def _device_status_sleep(self, d: SaecoClient, ev: threading.Event):
         to_sleep = 10
-        if d.pin and d.last_status.running:
+        if d.pin and d.last_status is not None and d.last_status.running:
             to_sleep = 3
 
         ev.wait(timeout=to_sleep)

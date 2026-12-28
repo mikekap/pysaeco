@@ -1,8 +1,17 @@
 import datetime
 import json
+import threading
 from types import SimpleNamespace
 
-from pysaeco.avanti import AvantiFrame, AvantiResponse, Espresso, MachineStatus
+from pysaeco.avanti import (
+    AvantiFrame,
+    AvantiNoResponseError,
+    AvantiPinError,
+    AvantiResponse,
+    Espresso,
+    MachineStatus,
+    PowerState,
+)
 from pysaeco.server import Server
 
 
@@ -287,3 +296,172 @@ def test_http_status_page_is_served(tmp_path) -> None:
     assert status == 200
     assert content_type == "text/html; charset=utf-8"
     assert b"/api/devices" in body
+
+
+def test_unpaired_device_thread_exits_and_deregisters_on_ble_disconnect(tmp_path) -> None:
+    server = Server(
+        database_path=str(tmp_path / "pysaeco.sqlite3"),
+        mqtt_host=None,
+        mqtt_port=1883,
+        topic_prefix="coffee",
+        discovery_prefix="homeassistant",
+        autodiscovery_recipes=None,
+    )
+
+    class UnpairedDisconnectingDevice:
+        address = "00:07:80:C9:43:40"
+        name = "SAECO 000780C94340"
+        pin = None
+        last_status = None
+
+        def __init__(self) -> None:
+            self.is_connected = True
+            self._cb = None
+            self.show_pin_calls = 0
+
+        def set_disconnected_callback(self, cb) -> None:
+            self._cb = cb
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            del exc_type, exc, tb
+
+        def read_status(self) -> MachineStatus:
+            raise AvantiPinError(message="PIN is required for this command")
+
+        def show_pin(self) -> list[AvantiFrame]:
+            self.show_pin_calls += 1
+            return []
+
+        def simulate_ble_disconnect(self) -> None:
+            self.is_connected = False
+            if self._cb is not None:
+                self._cb()
+
+    device = UnpairedDisconnectingDevice()
+    event = threading.Event()
+    thread = threading.Thread(target=server._device_thread, args=(device, event), daemon=True)
+    server._devices[device.address] = (thread, event, device)
+    thread.start()
+
+    # Wait briefly for initial show_pin, then trigger BLE disconnect
+    deadline = threading.Event()
+    for _ in range(50):
+        if device.show_pin_calls >= 1:
+            break
+        deadline.wait(0.02)
+
+    assert device.show_pin_calls == 1
+    device.simulate_ble_disconnect()
+    thread.join(timeout=2.0)
+
+    assert not thread.is_alive()
+    assert device.address not in server._devices
+
+
+def test_no_response_updates_cached_device_status_to_off(tmp_path) -> None:
+    server = Server(
+        database_path=str(tmp_path / "pysaeco.sqlite3"),
+        mqtt_host=None,
+        mqtt_port=1883,
+        topic_prefix="coffee",
+        discovery_prefix="homeassistant",
+        autodiscovery_recipes=None,
+    )
+
+    class StandbyDevice:
+        address = "00:07:80:C9:43:40"
+        name = "SAECO 000780C94340"
+        pin = 9049
+
+        def __init__(self) -> None:
+            self.is_connected = True
+            self.last_status = MachineStatus(power=PowerState.ON, running=True)
+
+        def record_status(self, status: MachineStatus) -> MachineStatus:
+            self.last_status = status
+            return status
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            del exc_type, exc, tb
+
+        def read_status(self) -> MachineStatus:
+            self.is_connected = False
+            raise AvantiNoResponseError(message="expected read_status response")
+
+    device = StandbyDevice()
+    event = threading.Event()
+    server._devices[device.address] = (None, event, device)
+    server._device_thread(device, event)
+
+    assert device.last_status == MachineStatus(power=PowerState.OFF)
+    assert device.address not in server._devices
+
+
+def test_mqtt_reconnect_resubscribes_command_topic(tmp_path) -> None:
+    server = Server(
+        database_path=str(tmp_path / "pysaeco.sqlite3"),
+        mqtt_host=None,
+        mqtt_port=1883,
+        topic_prefix="coffee",
+        discovery_prefix="homeassistant",
+        autodiscovery_recipes=None,
+    )
+    fake_mqtt = FakeMqttClient()
+
+    server._on_mqtt_connect(fake_mqtt, None, None, 0)
+
+    assert fake_mqtt.subscriptions == ["coffee/+/command"]
+
+
+def test_server_stop_wakes_and_disconnects_active_device_threads(tmp_path) -> None:
+    server = Server(
+        database_path=str(tmp_path / "pysaeco.sqlite3"),
+        mqtt_host=None,
+        mqtt_port=1883,
+        topic_prefix="coffee",
+        discovery_prefix="homeassistant",
+        autodiscovery_recipes=None,
+    )
+
+    class ConnectedDevice:
+        address = "00:07:80:C9:43:40"
+        name = "SAECO 000780C94340"
+        pin = 9049
+        last_status = MachineStatus(power=PowerState.ON, running=False)
+
+        def __init__(self) -> None:
+            self.is_connected = True
+            self.disconnected = False
+            self.polled = threading.Event()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            del exc_type, exc, tb
+            self.disconnected = True
+
+        def read_status(self) -> MachineStatus:
+            self.polled.set()
+            return self.last_status
+
+    device = ConnectedDevice()
+    event = threading.Event()
+    thread = threading.Thread(target=server._device_thread, args=(device, event), daemon=True)
+    server._devices[device.address] = (thread, event, device)
+    thread.start()
+
+    assert device.polled.wait(timeout=2.0)
+    server.stop()
+
+    assert not thread.is_alive()
+    assert device.disconnected is True
+    assert device.address not in server._devices
+
+
