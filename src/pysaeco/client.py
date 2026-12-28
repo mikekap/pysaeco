@@ -129,7 +129,10 @@ class SaecoClient:
 
     def read_status(self) -> MachineStatus:
         frames = self._call(self._read_status_frames, self._require_pin())
-        self._last_status = MachineStatus.from_avanti_frames(frames)
+        return self.record_status(MachineStatus.from_avanti_frames(frames))
+
+    def record_status(self, status: MachineStatus) -> MachineStatus:
+        self._last_status = status
         self._last_status_timestamp = datetime.datetime.now(datetime.UTC)
         return self._last_status
 

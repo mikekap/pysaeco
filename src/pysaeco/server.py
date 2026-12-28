@@ -22,13 +22,6 @@ from .homeassistant import build_discovery_payloads
 logger = logging.getLogger(__name__)
 
 
-def _mqtt_client(host, port) -> mqtt.Client:
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    client.connect(host, port)
-    client.loop_start()
-    return client
-
-
 class Server:
     def __init__(
         self,
@@ -47,10 +40,13 @@ class Server:
         self._topic_prefix = topic_prefix.strip("/")
         self._discovery_prefix = discovery_prefix.strip("/")
         self._autodiscovery_recipes = autodiscovery_recipes
-        self._mqtt_client = _mqtt_client(mqtt_host, mqtt_port) if mqtt_host is not None else None
-        if self._mqtt_client is not None:
+        self._mqtt_client = None
+        if mqtt_host is not None:
+            self._mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
             self._mqtt_client.on_message = self._on_mqtt_message
-            self._mqtt_client.subscribe(f"{self._topic_prefix}/+/command")
+            self._mqtt_client.on_connect = self._on_mqtt_connect
+            self._mqtt_client.connect(mqtt_host, mqtt_port)
+            self._mqtt_client.loop_start()
 
         self._stop_event = threading.Event()
         self._discovery_thread = threading.Thread(
@@ -170,6 +166,10 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
             retain=True,
         ).wait_for_publish()
         self._last_published_status[d.address] = status
+
+    def _on_mqtt_connect(self, client, userdata, flags, reason_code, properties):
+        if reason_code == 0:
+            client.subscribe(f"{self._topic_prefix}/+/command")
 
     def _on_mqtt_message(self, client, userdata, message):
         del client, userdata
@@ -377,23 +377,28 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
 
                     self._push_status_update(d)
                 except AvantiNoResponseError:
-                    machine_status = MachineStatus(power=PowerState.OFF)
-                    self._push_status_update_raw(d, machine_status)
+                    d.record_status(MachineStatus(power=PowerState.OFF))
+                    self._push_status_update(d)
                 except AvantiPinError:
                     if pin_from_db is not None:
                         self._remove_pin_from_db(d.address)
                         pin_from_db = None
 
                     if not pin_shown:
-                        pin_shown = True
-                        d.show_pin()
-                        logger.info(f"Device {d.address} not paired; showing pin.")
+                        try:
+                            d.show_pin()
+                        except AvantiNoResponseError:
+                            d.record_status(MachineStatus(power=PowerState.OFF))
+                            self._push_status_update(d)
+                        else:
+                            pin_shown = True
+                            logger.info(f"Device {d.address} not paired; showing pin.")
 
                 self._device_status_sleep(d, event)
 
     def _device_status_sleep(self, d: SaecoClient, ev: threading.Event):
         to_sleep = 10
-        if d.pin and d.last_status.running:
+        if d.pin and d.last_status is not None and d.last_status.running:
             to_sleep = 3
 
         ev.wait(timeout=to_sleep)
