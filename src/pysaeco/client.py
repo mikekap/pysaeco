@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import datetime
 import logging
+import sys
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import anyio
@@ -38,14 +40,58 @@ def scan(timeout: float = 5.0, name_prefix: str | None = None) -> list[SaecoClie
     return anyio.run(_scan, timeout, name_prefix)
 
 
+async def _bluez_connected_devices(service_uuid: str) -> list[BLEDevice]:
+    """Find machines that a normal BLE scan can miss after a server restart.
+
+    BlueZ can keep the link open after pysaeco exits unexpectedly. A connected
+    machine may stop advertising, so even a longer scan won't find it. Check
+    BlueZ's connected devices for the same service UUID we scan for.
+    """
+    if sys.platform != "linux":
+        return []
+    try:
+        from bleak.backends.bluezdbus.defs import DEVICE_INTERFACE
+        from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+
+        manager = await get_global_bluez_manager()
+        # Bleak has no public API for this list. If its private cache changes,
+        # fall back to the regular scan results.
+        return _connected_devices(manager._properties.copy(), DEVICE_INTERFACE, service_uuid)
+    except Exception:
+        logger.debug("Unable to query BlueZ connected devices", exc_info=True)
+        return []
+
+
+def _connected_devices(properties: dict, interface: str, service_uuid: str) -> list[BLEDevice]:
+    target_uuid = service_uuid.lower()
+    connected: list[BLEDevice] = []
+    for path, interfaces in properties.items():
+        props = interfaces.get(interface)
+        if not props or not props.get("Connected"):
+            continue
+        uuids = [u.lower() for u in props.get("UUIDs", ())]
+        if target_uuid not in uuids:
+            continue
+        address = props.get("Address")
+        if not address:
+            continue
+        alias = props.get("Alias")
+        name = None if alias == address.replace(":", "-") else (alias or props.get("Name"))
+        # Preserve the BlueZ object path so Bleak can use the existing link.
+        # Passing just the address would trigger another scan for the silent device.
+        connected.append(BLEDevice(address, name, {"path": path, "props": props.copy()}))
+    return connected
+
+
 async def _scan(timeout: float, name_prefix: str | None) -> list[SaecoClient]:
     devices = await BleakScanner.discover(timeout=timeout, service_uuids=[SERVICE_UUID])
-    if name_prefix is None:
-        return [SaecoClient(device.address, name=device.name) for device in devices]
+    by_address = {device.address: device for device in devices}
+    for device in await _bluez_connected_devices(SERVICE_UUID):
+        by_address.setdefault(device.address, device)
     return [
-        SaecoClient(device.address, name=device.name)
-        for device in devices
-        if (device.name or "").startswith(name_prefix)
+        SaecoClient(device)
+        for device in by_address.values()
+        if name_prefix is None or (device.name or "").startswith(name_prefix)
     ]
 
 
@@ -68,6 +114,7 @@ class SaecoClient:
         self._timeout = timeout
         self._settle_delay = settle_delay
         self._wait_after_write = wait_after_write
+        self.on_disconnect: Callable[[], None] | None = None
         self._lock = threading.RLock()
 
         self._pin = pin
@@ -102,6 +149,12 @@ class SaecoClient:
             return None
         return self._address_or_device.name
 
+    @property
+    def is_connected(self) -> bool:
+        with self._lock:
+            client = self._client
+            return client is not None and client.is_connected
+
     def connect(self) -> None:
         with self._lock:
             self._connect_locked()
@@ -129,7 +182,10 @@ class SaecoClient:
 
     def read_status(self) -> MachineStatus:
         frames = self._call(self._read_status_frames, self._require_pin())
-        self._last_status = MachineStatus.from_avanti_frames(frames)
+        return self.record_status(MachineStatus.from_avanti_frames(frames))
+
+    def record_status(self, status: MachineStatus) -> MachineStatus:
+        self._last_status = status
         self._last_status_timestamp = datetime.datetime.now(datetime.UTC)
         return self._last_status
 
@@ -172,32 +228,48 @@ class SaecoClient:
         if self._portal is not None:
             return
         portal_cm = start_blocking_portal()
-        self._portal_cm = portal_cm
-        self._portal = portal_cm.__enter__()
-        self._portal.call(self._connect)
+        portal = portal_cm.__enter__()
+        try:
+            self._portal_cm = portal_cm
+            self._portal = portal
+            portal.call(self._connect)
+        except BaseException:
+            self._client = None
+            self._portal = None
+            self._portal_cm = None
+            portal_cm.__exit__(None, None, None)
+            raise
 
-    def _on_disconnect(self, client) -> None:
+    def _on_disconnect(self, client: Any) -> None:
         if self._client is not client:
             return
-        
+
         logger.warning(f"Client {self.address} disconnected!")
         self._client = None
+        callback = self.on_disconnect
+        if callback is not None:
+            callback()
 
     async def _connect(self) -> None:
-        if self._client is None:
-            self._client = BleakClient(
+        client = self._client
+        if client is None:
+            client = BleakClient(
                 self._address_or_device,
                 timeout=self._timeout,
                 disconnected_callback=self._on_disconnect,
                 services=[SERVICE_UUID],
             )
-        await self._client.connect()
+        await client.connect()
+        if not client.is_connected:
+            raise RuntimeError("BLE client disconnected during connect")
+        self._client = client
         logger.info(f"Client {self.address} connected!")
 
     async def _disconnect(self) -> None:
-        if self._client is not None:
-            await self._client.disconnect()
-            self._client = None
+        client = self._client
+        self._client = None
+        if client is not None and client.is_connected:
+            await client.disconnect()
 
     async def _wakeup(self) -> list[AvantiFrame]:
         return await self._write_and_collect(WAKEUP_CHAR_UUID, WAKEUP_VALUE)
@@ -256,7 +328,8 @@ class SaecoClient:
             if self._wait_after_write > 0:
                 await anyio.sleep(self._wait_after_write)
         finally:
-            await client.stop_notify(RESPONSE_CHAR_UUID)
+            if self._client is client and client.is_connected:
+                await client.stop_notify(RESPONSE_CHAR_UUID)
 
         frames = [frame for raw in raw_frames if (frame := parse_response_frame(raw)) is not None]
         try:

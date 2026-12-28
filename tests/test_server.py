@@ -17,6 +17,12 @@ class FakeMqttClient:
         self.subscriptions = []
         self.on_message = None
 
+    def connect(self, host, port):
+        self.on_connect(self, None, None, 0, None)
+
+    def loop_start(self):
+        pass
+
     def publish(self, topic: str, payload: str, retain: bool) -> FakePublish:
         self.published.append((topic, payload, retain))
         return FakePublish()
@@ -151,7 +157,7 @@ def test_push_status_update_only_publishes_when_status_changes(tmp_path) -> None
 
 def test_server_subscribes_to_command_topics(tmp_path, monkeypatch) -> None:
     fake_mqtt = FakeMqttClient()
-    monkeypatch.setattr("pysaeco.server._mqtt_client", lambda host, port: fake_mqtt)
+    monkeypatch.setattr("pysaeco.server.mqtt.Client", lambda version: fake_mqtt)
 
     Server(
         database_path=str(tmp_path / "pysaeco.sqlite3"),
@@ -164,6 +170,8 @@ def test_server_subscribes_to_command_topics(tmp_path, monkeypatch) -> None:
 
     assert fake_mqtt.subscriptions == ["coffee/+/command"]
     assert fake_mqtt.on_message is not None
+    fake_mqtt.on_connect(fake_mqtt, None, None, 0, None)
+    assert fake_mqtt.subscriptions == ["coffee/+/command"] * 2
 
 
 def test_handle_mqtt_message_dispatches_device_commands(tmp_path) -> None:

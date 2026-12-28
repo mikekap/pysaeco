@@ -22,13 +22,6 @@ from .homeassistant import build_discovery_payloads
 logger = logging.getLogger(__name__)
 
 
-def _mqtt_client(host, port) -> mqtt.Client:
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
-    client.connect(host, port)
-    client.loop_start()
-    return client
-
-
 class Server:
     def __init__(
         self,
@@ -47,10 +40,13 @@ class Server:
         self._topic_prefix = topic_prefix.strip("/")
         self._discovery_prefix = discovery_prefix.strip("/")
         self._autodiscovery_recipes = autodiscovery_recipes
-        self._mqtt_client = _mqtt_client(mqtt_host, mqtt_port) if mqtt_host is not None else None
-        if self._mqtt_client is not None:
+        self._mqtt_client = None
+        if mqtt_host is not None:
+            self._mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
             self._mqtt_client.on_message = self._on_mqtt_message
-            self._mqtt_client.subscribe(f"{self._topic_prefix}/+/command")
+            self._mqtt_client.on_connect = self._on_mqtt_connect
+            self._mqtt_client.connect(mqtt_host, mqtt_port)
+            self._mqtt_client.loop_start()
 
         self._stop_event = threading.Event()
         self._discovery_thread = threading.Thread(
@@ -74,8 +70,8 @@ class Server:
             self._discovery_thread.start()
 
     def serve_forever(self) -> None:
-        self.start()
         try:
+            self.start()
             while not self._stop_event.wait(timeout=3600):
                 pass
         except KeyboardInterrupt:
@@ -85,6 +81,13 @@ class Server:
 
     def stop(self) -> None:
         self._stop_event.set()
+        if self._discovery_thread.is_alive():
+            self._discovery_thread.join(timeout=5.0)
+        entries = list(self._devices.values())
+        for _, event, _ in entries:
+            event.set()
+        for thread, _, _ in entries:
+            thread.join(timeout=5.0)
         self.stop_http()
         if self._mqtt_client is not None:
             self._mqtt_client.disconnect()
@@ -170,6 +173,10 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
             retain=True,
         ).wait_for_publish()
         self._last_published_status[d.address] = status
+
+    def _on_mqtt_connect(self, client, userdata, flags, reason_code, properties):
+        if reason_code == 0:
+            client.subscribe(f"{self._topic_prefix}/+/command")
 
     def _on_mqtt_message(self, client, userdata, message):
         del client, userdata
@@ -340,6 +347,8 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                 devices = scan()
 
                 for d in devices:
+                    if self._stop_event.is_set():
+                        return
                     if d.address in self._devices:
                         continue
                     event = threading.Event()
@@ -359,17 +368,20 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
             self._device_thread_inner(d, event)
         except Exception:
             logger.exception(f"Device thread for {d.address} crashed!")
-        
-        del self._devices[d.address]
+        finally:
+            self._devices.pop(d.address, None)
 
     def _device_thread_inner(self, d: SaecoClient, event: threading.Event):
         logger.info(f"Starting thread for device {d.address}")
         pin_from_db = self._pin_from_db(d.address)
         pin_shown = False
+        d.on_disconnect = event.set
         with d:
             self._push_discovery(d)
-            while True:
+            while not self._stop_event.is_set():
                 try:
+                    if not d.is_connected:
+                        break
                     if pin_from_db is not None and d.pin is None:
                         d.pair(pin_from_db)
                     else:
@@ -377,8 +389,8 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
 
                     self._push_status_update(d)
                 except AvantiNoResponseError:
-                    machine_status = MachineStatus(power=PowerState.OFF)
-                    self._push_status_update_raw(d, machine_status)
+                    d.record_status(MachineStatus(power=PowerState.OFF))
+                    self._push_status_update(d)
                 except AvantiPinError:
                     if pin_from_db is not None:
                         self._remove_pin_from_db(d.address)
@@ -388,8 +400,8 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
                         try:
                             d.show_pin()
                         except AvantiNoResponseError:
-                            machine_status = MachineStatus(power=PowerState.OFF)
-                            self._push_status_update_raw(d, machine_status)
+                            d.record_status(MachineStatus(power=PowerState.OFF))
+                            self._push_status_update(d)
                         else:
                             pin_shown = True
                             logger.info(f"Device {d.address} not paired; showing pin.")
@@ -398,7 +410,7 @@ ON CONFLICT(device_address) DO UPDATE SET pin = excluded.pin;
 
     def _device_status_sleep(self, d: SaecoClient, ev: threading.Event):
         to_sleep = 10
-        if d.pin and d.last_status.running:
+        if d.pin and d.last_status is not None and d.last_status.running:
             to_sleep = 3
 
         ev.wait(timeout=to_sleep)
