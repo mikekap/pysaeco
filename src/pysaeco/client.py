@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import anyio
@@ -68,6 +69,7 @@ class SaecoClient:
         self._timeout = timeout
         self._settle_delay = settle_delay
         self._wait_after_write = wait_after_write
+        self.on_disconnect: Callable[[], None] | None = None
         self._lock = threading.RLock()
 
         self._pin = pin
@@ -101,6 +103,12 @@ class SaecoClient:
         if isinstance(self._address_or_device, str):
             return None
         return self._address_or_device.name
+
+    @property
+    def is_connected(self) -> bool:
+        with self._lock:
+            client = self._client
+            return client is not None and client.is_connected
 
     def connect(self) -> None:
         with self._lock:
@@ -172,32 +180,48 @@ class SaecoClient:
         if self._portal is not None:
             return
         portal_cm = start_blocking_portal()
-        self._portal_cm = portal_cm
-        self._portal = portal_cm.__enter__()
-        self._portal.call(self._connect)
+        portal = portal_cm.__enter__()
+        try:
+            self._portal_cm = portal_cm
+            self._portal = portal
+            portal.call(self._connect)
+        except BaseException:
+            self._client = None
+            self._portal = None
+            self._portal_cm = None
+            portal_cm.__exit__(None, None, None)
+            raise
 
-    def _on_disconnect(self, client) -> None:
+    def _on_disconnect(self, client: Any) -> None:
         if self._client is not client:
             return
-        
+
         logger.warning(f"Client {self.address} disconnected!")
         self._client = None
+        callback = self.on_disconnect
+        if callback is not None:
+            callback()
 
     async def _connect(self) -> None:
-        if self._client is None:
-            self._client = BleakClient(
+        client = self._client
+        if client is None:
+            client = BleakClient(
                 self._address_or_device,
                 timeout=self._timeout,
                 disconnected_callback=self._on_disconnect,
                 services=[SERVICE_UUID],
             )
-        await self._client.connect()
+        await client.connect()
+        if not client.is_connected:
+            raise RuntimeError("BLE client disconnected during connect")
+        self._client = client
         logger.info(f"Client {self.address} connected!")
 
     async def _disconnect(self) -> None:
-        if self._client is not None:
-            await self._client.disconnect()
-            self._client = None
+        client = self._client
+        self._client = None
+        if client is not None and client.is_connected:
+            await client.disconnect()
 
     async def _wakeup(self) -> list[AvantiFrame]:
         return await self._write_and_collect(WAKEUP_CHAR_UUID, WAKEUP_VALUE)
@@ -256,7 +280,8 @@ class SaecoClient:
             if self._wait_after_write > 0:
                 await anyio.sleep(self._wait_after_write)
         finally:
-            await client.stop_notify(RESPONSE_CHAR_UUID)
+            if self._client is client and client.is_connected:
+                await client.stop_notify(RESPONSE_CHAR_UUID)
 
         frames = [frame for raw in raw_frames if (frame := parse_response_frame(raw)) is not None]
         try:
